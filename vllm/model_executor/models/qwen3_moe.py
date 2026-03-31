@@ -40,6 +40,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
@@ -64,6 +65,12 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.sequence import IntermediateTensors
+from vllm.utils.profiling import (
+    MoeLayerProfiledEvents,
+    clear_layer_profiler,
+    get_layer_profiler,
+    update_layer_profiler,
+)
 
 from .interfaces import (
     EagleModelMixin,
@@ -229,11 +236,15 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
+        profiler = get_layer_profiler()
+
         if self.is_sequence_parallel:
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
+        with profiler.time(MoeLayerProfiledEvents.MOE_GATE):
+            router_logits, _ = self.gate(hidden_states)
+
         shared_out, fused_out = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
         )
@@ -388,6 +399,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
         # `mlp_only_layers` in the config.
         layer_idx = extract_layer_index(prefix)
+        self.layer_idx = layer_idx
         mlp_only_layers = (
             [] if not hasattr(config, "mlp_only_layers") else config.mlp_only_layers
         )
@@ -416,20 +428,41 @@ class Qwen3MoeDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Self Attention
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+        if isinstance(self.mlp, Qwen3MoeSparseMoeBlock):
+            attn_metadata = get_forward_context().attn_metadata
+            if attn_metadata is None:
+                profiler = clear_layer_profiler()
+            else:
+                profiler = update_layer_profiler(
+                    layer_idx=self.layer_idx,
+                    attn_metadata=attn_metadata[  # pyrefly: ignore
+                        self.self_attn.attn.layer_name
+                    ],
+                )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
+            profiler = clear_layer_profiler()
+
+        # Self Attention
+        with profiler.time(MoeLayerProfiledEvents.INPUT_LN):
+            if residual is None:
+                residual = hidden_states
+                hidden_states = self.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        with profiler.time(MoeLayerProfiledEvents.ATTENTION):
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
 
         # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        with profiler.time(MoeLayerProfiledEvents.POST_LN):
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
         hidden_states = self.mlp(hidden_states)
+
+        profiler.dump()
         return hidden_states, residual
 
 

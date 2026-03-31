@@ -5,9 +5,10 @@
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import Response
 
-from vllm.config import ProfilerConfig
 from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
+
+# from vllm.config import ProfilerConfig
 
 logger = init_logger(__name__)
 
@@ -35,12 +36,12 @@ async def stop_profile(raw_request: Request):
 
 
 def attach_router(app: FastAPI):
-    profiler_config = getattr(app.state.args, "profiler_config", None)
-    assert profiler_config is None or isinstance(profiler_config, ProfilerConfig)
-    if profiler_config is not None and profiler_config.profiler is not None:
-        logger.warning_once(
-            "Profiler with mode '%s' is enabled in the "
-            "API server. This should ONLY be used for local development!",
-            profiler_config.profiler,
-        )
-        app.include_router(router)
+    # profiler_config = getattr(app.state.args, "profiler_config", None)
+    # assert profiler_config is None or isinstance(profiler_config, ProfilerConfig)
+    # if profiler_config is not None and profiler_config.profiler is not None:
+    # logger.warning_once(
+    #     "Profiler with mode '%s' is enabled in the "
+    #     "API server. This should ONLY be used for local development!",
+    #     profiler_config.profiler,
+    # )
+    app.include_router(router)

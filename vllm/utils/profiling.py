@@ -3,10 +3,20 @@
 
 from __future__ import annotations
 
+import json
 import contextlib
+import enum
+import os
 from collections.abc import Callable
 from functools import wraps
-from typing import Any
+from typing import Any, Protocol
+
+import torch
+import torch.distributed as dist
+
+from vllm.distributed import get_ep_group, get_tp_group
+from vllm.distributed.parallel_state import get_dp_group
+from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
 
 @contextlib.contextmanager
@@ -54,3 +64,169 @@ def cprofile(save_file: str | None = None, enabled: bool = True):
         return wrapper
 
     return decorator
+
+
+ENABLE_PROFILE: bool = False
+PROFILER_DUMP_PREFIX = os.environ.get("VLLM_PROFILER_DUMP_PREFIX", "profiler-dump")
+
+
+def set_enable_profile(enabled: bool):
+    global ENABLE_PROFILE
+    ENABLE_PROFILE = enabled
+
+
+class MoeLayerProfiledEvents(enum.StrEnum):
+    INPUT_LN = "input_layernorm"
+    ATTENTION = "attention"
+    POST_LN = "post_layernorm"
+    MOE_GATE = "moe_gate"
+    MOE_TOPK = "moe_topk"
+    MOE_DISPATCH = "moe_dispatch"
+    MOE_COMPUTE = "moe_compute"
+    MOE_COMBINE = "moe_combine"
+
+
+class LayerProfiler(Protocol):
+    def __init__(self, layer_idx: int, attn_metadata: FlashAttentionMetadata): ...
+    def time(
+        self, event: MoeLayerProfiledEvents
+    ) -> contextlib.AbstractContextManager: ...
+    def register_topk_ids(
+        self, topk_ids: torch.Tensor, num_global_experts: int
+    ) -> None: ...
+    def dump(self) -> None: ...
+
+
+_ITER: int = 0
+
+
+def consensus_iter():
+    global _ITER
+    _is_rank_0 = dist.get_rank() == 0
+    _iter_v = _ITER if _is_rank_0 else 0
+    if _is_rank_0:
+        _ITER += 1
+    _iter_t = torch.tensor(_iter_v, device="cuda")
+    dist.broadcast(_iter_t, src=0)
+    return _iter_t.item()
+
+
+class _MoeLayerProfiler:
+    def __init__(
+        self,
+        layer_idx: int,
+        attn_metadata: FlashAttentionMetadata,
+    ):
+        self.parallel_state = {
+            "dp": get_dp_group().rank_in_group,
+            "tp": get_tp_group().rank_in_group,
+            "ep": get_ep_group().rank_in_group,
+        }
+
+        self.layer_idx = layer_idx
+
+        ps_desc = "-".join(f"{k}{v}" for k, v in self.parallel_state.items())
+        self.dump_path = f"{PROFILER_DUMP_PREFIX}.{ps_desc}.jsonl"
+
+        self.events = {
+            e: (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            for e in MoeLayerProfiledEvents
+        }
+
+        self.attn_metadata = attn_metadata
+        self.expert_counts: list[int]
+
+        self._topk_ids: torch.Tensor
+        self._num_global_experts: int
+
+        self.iter = consensus_iter()
+
+    @contextlib.contextmanager
+    def time(self, event: MoeLayerProfiledEvents):
+        start, end = self.events[event]
+        start.record()
+        try:
+            yield
+        finally:
+            end.record()
+
+    def register_topk_ids(self, topk_ids: torch.Tensor, num_global_experts: int):
+        self._topk_ids = topk_ids
+        self._num_global_experts = num_global_experts
+
+    def _make_moe_dist(self):
+        counts = torch.bincount(
+            self._topk_ids.flatten(), minlength=self._num_global_experts
+        )
+        del self._topk_ids
+        return counts.cpu().tolist()
+
+    def dump(self):
+        query_lens = (
+            self.attn_metadata.query_start_loc[1:]
+            - self.attn_metadata.query_start_loc[:-1]
+        )
+        context_lens = self.attn_metadata.seq_lens - query_lens
+        with open(self.dump_path, "a") as f:
+            result = {
+                "parallel_state": self.parallel_state,
+                "layer_idx": self.layer_idx,
+                "iter": self.iter,
+                "attn": {
+                    "num_tokens": self.attn_metadata.num_actual_tokens,
+                    "max_query_len": self.attn_metadata.max_query_len,
+                    "max_kv_len": self.attn_metadata.max_seq_len,
+                    "query_lens": query_lens.cpu().tolist(),
+                    "seq_lens": self.attn_metadata.seq_lens.cpu().tolist(),
+                    "context_lens": context_lens.cpu().tolist(),
+                },
+                "moe": {
+                    "distribution": self._make_moe_dist(),
+                },
+                "timings": {},
+            }
+            for event, (start, end) in self.events.items():
+                start.synchronize()
+                end.synchronize()
+                elapsed_time = start.elapsed_time(end)
+                result["timings"][event.value] = elapsed_time
+            f.write(json.dumps(result) + "\n")
+
+
+class NullProfiler:
+    def __init__(self, *args: Any, **kwargs: Any):
+        self.iter = consensus_iter()
+        pass
+
+    @contextlib.contextmanager
+    def time(self, *args: Any, **kwargs: Any):
+        yield
+
+    def register_topk_ids(self, *args: Any, **kwargs: Any):
+        pass
+
+    def dump(self, *args: Any, **kwargs: Any):
+        pass
+
+
+_LAYER_PROFILER: LayerProfiler = None
+
+
+def get_layer_profiler():
+    return _LAYER_PROFILER
+
+
+def update_layer_profiler(layer_idx: int, attn_metadata: FlashAttentionMetadata):
+    global _LAYER_PROFILER
+    if ENABLE_PROFILE:
+        _LAYER_PROFILER = _MoeLayerProfiler(layer_idx, attn_metadata)
+    return _LAYER_PROFILER
+
+
+def clear_layer_profiler():
+    global _LAYER_PROFILER
+    _LAYER_PROFILER = NullProfiler()
+    return _LAYER_PROFILER

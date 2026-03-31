@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.cpu import CpuPlatform, LogicalCPUInfo
 from vllm.profiler.wrapper import TorchProfilerWrapper
+from vllm.utils.profiling import set_enable_profile
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.cpu_model_runner import CPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
@@ -240,9 +241,10 @@ class CPUWorker(Worker):
         return ",".join([str(x.id) for x in logical_cpu_list])
 
     def profile(self, is_start: bool = True, profile_prefix: str | None = None):
-        if self.profiler is None:
-            raise RuntimeError("Profiler is not enabled.")
-        if is_start:
-            self.profiler.start()
-        else:
-            self.profiler.stop()
+        set_enable_profile(is_start)
+        # if self.profiler is None:
+        #     raise RuntimeError("Profiler is not enabled.")
+        # if is_start:
+        #     self.profiler.start()
+        # else:
+        #     self.profiler.stop()
