@@ -97,15 +97,30 @@ class LayerProfiler(Protocol):
     def dump(self) -> None: ...
 
 
-_ITER: int = 0
+class ProfilePhase(enum.StrEnum):
+    PREFILL = "prefill"
+    DECODE = "decode"
 
 
-def consensus_iter():
-    global _ITER
+_COUNTERS: dict[str, int] = {}
+
+
+def _infer_phase(attn_metadata: FlashAttentionMetadata) -> ProfilePhase:
+    # Heuristic:
+    # - decode: per-seq query is typically 1 token (max_query_len == 1)
+    # - prefill: query spans multiple tokens (max_query_len > 1)
+    #
+    # This keeps the trace format stable without requiring upstream plumbing.
+    return (ProfilePhase.DECODE if attn_metadata.max_query_len == 1 else
+            ProfilePhase.PREFILL)
+
+
+def consensus_iter(counter_name: str) -> int:
+    global _COUNTERS
     _is_rank_0 = dist.get_rank() == 0
-    _iter_v = _ITER if _is_rank_0 else 0
+    _iter_v = _COUNTERS.get(counter_name, 0) if _is_rank_0 else 0
     if _is_rank_0:
-        _ITER += 1
+        _COUNTERS[counter_name] = _iter_v + 1
     _iter_t = torch.tensor(_iter_v, device="cuda")
     dist.broadcast(_iter_t, src=0)
     return _iter_t.item()
@@ -142,7 +157,11 @@ class _MoeLayerProfiler:
         self._topk_ids: torch.Tensor
         self._num_global_experts: int
 
-        self.iter = consensus_iter()
+        self.phase: ProfilePhase = _infer_phase(attn_metadata)
+        # Keep both a global ordering (for correlation across phases) and a
+        # per-phase step counter (so prefill/decode don't share the same step).
+        self.global_iter = consensus_iter("global")
+        self.iter = consensus_iter(f"phase:{self.phase.value}")
 
     @contextlib.contextmanager
     def time(self, event: MoeLayerProfiledEvents):
@@ -174,6 +193,8 @@ class _MoeLayerProfiler:
             result = {
                 "parallel_state": self.parallel_state,
                 "layer_idx": self.layer_idx,
+                "phase": self.phase.value,
+                "global_iter": self.global_iter,
                 "iter": self.iter,
                 "attn": {
                     "num_tokens": self.attn_metadata.num_actual_tokens,
@@ -198,7 +219,8 @@ class _MoeLayerProfiler:
 
 class NullProfiler:
     def __init__(self, *args: Any, **kwargs: Any):
-        self.iter = consensus_iter()
+        self.global_iter = consensus_iter("global")
+        self.iter = consensus_iter("phase:null")
         pass
 
     @contextlib.contextmanager
