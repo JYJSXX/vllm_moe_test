@@ -36,9 +36,7 @@ class SharedFusedMoE(FusedMoE):
                     and get_tensor_model_parallel_world_size() > 1
                     and self.must_reduce_shared_expert_outputs()
                 ):
-                    with profiler.time(
-                        MoeLayerProfiledEvents.SHARED_EXPERT_TP_COMM
-                    ):
+                    with profiler.time(MoeLayerProfiledEvents.TP_COMM):
                         shared_out = tensor_model_parallel_all_reduce(shared_out)
             else:
                 shared_out = None
@@ -59,6 +57,6 @@ class SharedFusedMoE(FusedMoE):
                 and get_tensor_model_parallel_world_size() > 1
                 and self.must_reduce_shared_expert_outputs()
             ):
-                with profiler.time(MoeLayerProfiledEvents.SHARED_EXPERT_TP_COMM):
+                with profiler.time(MoeLayerProfiledEvents.TP_COMM):
                     shared_out = tensor_model_parallel_all_reduce(shared_out)
         return shared_out, fused_out

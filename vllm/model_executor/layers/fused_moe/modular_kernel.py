@@ -1366,33 +1366,31 @@ class FusedMoEKernelModularImpl:
                 apply_router_weight_on_input,
             )
 
-        with profiler.time(MoeLayerProfiledEvents.MOE_COMPUTE):
-            fused_out = self._fused_experts(
-                in_dtype=hidden_states.dtype,
-                a1q=a1q,
-                a1q_scale=a1q_scale,
-                w1=w1,
-                w2=w2,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                activation=activation,
-                global_num_experts=global_num_experts,
-                local_num_experts=local_num_experts,
-                expert_map=expert_map,
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                expert_tokens_meta=expert_tokens_meta,
-            )
+        fused_out = self._fused_experts(
+            in_dtype=hidden_states.dtype,
+            a1q=a1q,
+            a1q_scale=a1q_scale,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=activation,
+            global_num_experts=global_num_experts,
+            local_num_experts=local_num_experts,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            expert_tokens_meta=expert_tokens_meta,
+        )
 
-        with profiler.time(MoeLayerProfiledEvents.MOE_COMBINE):
-            return self._finalize(
-                output,
-                fused_out,
-                hidden_states,
-                topk_weights,
-                topk_ids,
-                apply_router_weight_on_input,
-                shared_experts_input=shared_experts_input,
-            )
+        return self._finalize(
+            output,
+            fused_out,
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            apply_router_weight_on_input,
+            shared_experts_input=shared_experts_input,
+        )
 
 
 @final

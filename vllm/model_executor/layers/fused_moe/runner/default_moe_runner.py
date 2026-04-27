@@ -31,7 +31,6 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
-from vllm.utils.profiling import MoeLayerProfiledEvents, get_layer_profiler
 from vllm.utils.torch_utils import (
     HAS_OPAQUE_TYPE,
     ModuleName,
@@ -485,8 +484,6 @@ class DefaultMoERunner(MoERunner):
         shared_input = shared_input if shared_input is not None else hidden_states
         shared_output: torch.Tensor | None = None
 
-        profiler = get_layer_profiler()
-
         # Run this before quant_method to avoid inplace issues.
         if run_shared_experts_before:
             shared_output = self._apply_shared_experts(shared_input, False)
@@ -498,11 +495,10 @@ class DefaultMoERunner(MoERunner):
                 router_logits=router_logits,
             )
         else:
-            with profiler.time(MoeLayerProfiledEvents.MOE_TOPK):
-                topk_weights, topk_ids = self.router.select_experts(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                )
+            topk_weights, topk_ids = self.router.select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+            )
 
             result = self.quant_method.apply(
                 layer=layer,
@@ -511,8 +507,6 @@ class DefaultMoERunner(MoERunner):
                 topk_ids=topk_ids,
                 shared_experts_input=shared_input,
             )
-
-            profiler.register_topk_ids(topk_ids, self.moe_config.num_experts)
 
         if isinstance(result, tuple):
             assert shared_output is None

@@ -13,6 +13,7 @@ vllm bench serve \
     --profile \
     --dataset-name custom \
     --dataset-path ./mixed_pool_bucketed.jsonl \
+    --num-warmups 2 \
     --num-prompts 64
     # --random-input-len 1024 \
     # --random-output-len 128 \

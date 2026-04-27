@@ -243,8 +243,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         # router_logits: (num_tokens, n_experts)
-        with profiler.time(MoeLayerProfiledEvents.MOE_GATE):
-            router_logits, _ = self.gate(hidden_states)
+        router_logits, _ = self.gate(hidden_states)
 
         shared_out, fused_out = self.experts(
             hidden_states=hidden_states, router_logits=router_logits
@@ -254,13 +253,13 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            with profiler.time(MoeLayerProfiledEvents.MOE_TP_ALLGATHER):
+            with profiler.time(MoeLayerProfiledEvents.TP_COMM):
                 final_hidden_states = tensor_model_parallel_all_gather(
                     final_hidden_states, 0
                 )
             final_hidden_states = final_hidden_states[:num_tokens]
         elif self.tp_size > 1:
-            with profiler.time(MoeLayerProfiledEvents.MOE_TP_ALLREDUCE):
+            with profiler.time(MoeLayerProfiledEvents.TP_COMM):
                 final_hidden_states = (
                     self.experts.maybe_all_reduce_tensor_model_parallel(  # noqa E501
                         final_hidden_states
@@ -371,10 +370,11 @@ class Qwen3MoeAttention(nn.Module):
         k_by_head = self.k_norm(k_by_head)
         k = k_by_head.view(k.shape)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q, k, v)
+        with profiler.time(MoeLayerProfiledEvents.ATTENTION):
+            attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         if get_tensor_model_parallel_world_size() > 1:
-            with profiler.time(MoeLayerProfiledEvents.ATTN_TP_COMM):
+            with profiler.time(MoeLayerProfiledEvents.TP_COMM):
                 output = tensor_model_parallel_all_reduce(output)
         return output
 
@@ -441,38 +441,32 @@ class Qwen3MoeDecoderLayer(nn.Module):
         if isinstance(self.mlp, Qwen3MoeSparseMoeBlock):
             attn_metadata = get_forward_context().attn_metadata
             if attn_metadata is None:
-                profiler = clear_layer_profiler()
+                clear_layer_profiler()
             else:
-                profiler = update_layer_profiler(
+                update_layer_profiler(
                     layer_idx=self.layer_idx,
                     attn_metadata=attn_metadata[  # pyrefly: ignore
                         self.self_attn.attn.layer_name
                     ],
                 )
         else:
-            profiler = clear_layer_profiler()
+            clear_layer_profiler()
 
         # Self Attention
-        with profiler.time(MoeLayerProfiledEvents.INPUT_LN):
-            if residual is None:
-                residual = hidden_states
-                hidden_states = self.input_layernorm(hidden_states)
-            else:
-                hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        with profiler.time(MoeLayerProfiledEvents.ATTENTION):
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-            )
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        hidden_states = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+        )
 
         # Fully Connected
-        with profiler.time(MoeLayerProfiledEvents.POST_LN):
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual
-            )
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
 
-        profiler.dump()
         return hidden_states, residual
 
 
