@@ -38,6 +38,7 @@ from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
     tensor_model_parallel_all_gather,
 )
 from vllm.forward_context import get_forward_context
@@ -253,14 +254,18 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            final_hidden_states = tensor_model_parallel_all_gather(
-                final_hidden_states, 0
-            )
+            with profiler.time(MoeLayerProfiledEvents.MOE_TP_ALLGATHER):
+                final_hidden_states = tensor_model_parallel_all_gather(
+                    final_hidden_states, 0
+                )
             final_hidden_states = final_hidden_states[:num_tokens]
         elif self.tp_size > 1:
-            final_hidden_states = self.experts.maybe_all_reduce_tensor_model_parallel(  # noqa E501
-                final_hidden_states
-            )
+            with profiler.time(MoeLayerProfiledEvents.MOE_TP_ALLREDUCE):
+                final_hidden_states = (
+                    self.experts.maybe_all_reduce_tensor_model_parallel(  # noqa E501
+                        final_hidden_states
+                    )
+                )
 
         # return to 1d if input is 1d
         return final_hidden_states.squeeze(0) if is_input_1d else final_hidden_states
@@ -319,6 +324,7 @@ class Qwen3MoeAttention(nn.Module):
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
+            reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
@@ -353,6 +359,7 @@ class Qwen3MoeAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        profiler = get_layer_profiler()
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         # Add qk-norm
@@ -366,6 +373,9 @@ class Qwen3MoeAttention(nn.Module):
         q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
+        if get_tensor_model_parallel_world_size() > 1:
+            with profiler.time(MoeLayerProfiledEvents.ATTN_TP_COMM):
+                output = tensor_model_parallel_all_reduce(output)
         return output
 
 

@@ -378,6 +378,10 @@ def set_forward_context(
     )
 
     try:
+        from vllm.utils.profiling import begin_step_profilers, reset_step_profilers
+
+        reset_step_profilers()
+        begin_step_profilers(attn_metadata)
         with override_forward_context(forward_context):
             yield
     finally:

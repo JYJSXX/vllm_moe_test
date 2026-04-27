@@ -5,6 +5,7 @@ import pytest
 from vllm.config import ProfilerConfig
 from vllm.config.profiler import _is_uri_path
 from vllm.profiler.wrapper import WorkerProfiler
+from vllm.v1.worker.gpu_worker import Worker
 
 
 class ConcreteWorkerProfiler(WorkerProfiler):
@@ -236,3 +237,43 @@ class TestIsUriPath:
     def test_is_uri_path(self, path, expected):
         """Test that _is_uri_path correctly identifies URI vs local paths."""
         assert _is_uri_path(path) == expected
+
+
+class _FakeRuntimeProfiler:
+    def __init__(self, *args, **kwargs):
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.args = args
+        self.kwargs = kwargs
+
+    def start(self):
+        self.start_calls += 1
+
+    def stop(self):
+        self.stop_calls += 1
+
+
+def test_worker_profile_start_stop_torch(monkeypatch, default_profiler_config):
+    worker = object.__new__(Worker)
+    worker.profiler = None
+    worker.profiler_config = default_profiler_config
+    worker.local_rank = 0
+    worker.rank = 3
+
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.TorchProfilerWrapper", _FakeRuntimeProfiler
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu_worker.set_enable_profile", lambda enabled: None
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_worker_rank_suffix", lambda global_rank: "dp1-tp0"
+    )
+
+    worker.profile(is_start=True, profile_prefix="imbalance")
+    assert isinstance(worker.profiler, _FakeRuntimeProfiler)
+    assert worker.profiler.kwargs["worker_name"] == "imbalance_dp1-tp0"
+    assert worker.profiler.start_calls == 1
+
+    worker.profile(is_start=False)
+    assert worker.profiler.stop_calls == 1

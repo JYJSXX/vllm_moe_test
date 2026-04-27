@@ -8,6 +8,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+from vllm.utils.profiling import MoeLayerProfiledEvents, get_layer_profiler
 
 
 # TODO(bnell): Add shared + fused combo function? e.g. +
@@ -23,6 +24,7 @@ class SharedFusedMoE(FusedMoE):
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        profiler = get_layer_profiler()
         if not self.use_overlapped:
             if self._shared_experts is not None:
                 shared_out = self._shared_experts(hidden_states)
@@ -34,7 +36,10 @@ class SharedFusedMoE(FusedMoE):
                     and get_tensor_model_parallel_world_size() > 1
                     and self.must_reduce_shared_expert_outputs()
                 ):
-                    shared_out = tensor_model_parallel_all_reduce(shared_out)
+                    with profiler.time(
+                        MoeLayerProfiledEvents.SHARED_EXPERT_TP_COMM
+                    ):
+                        shared_out = tensor_model_parallel_all_reduce(shared_out)
             else:
                 shared_out = None
 
@@ -54,5 +59,6 @@ class SharedFusedMoE(FusedMoE):
                 and get_tensor_model_parallel_world_size() > 1
                 and self.must_reduce_shared_expert_outputs()
             ):
-                shared_out = tensor_model_parallel_all_reduce(shared_out)
+                with profiler.time(MoeLayerProfiledEvents.SHARED_EXPERT_TP_COMM):
+                    shared_out = tensor_model_parallel_all_reduce(shared_out)
         return shared_out, fused_out
