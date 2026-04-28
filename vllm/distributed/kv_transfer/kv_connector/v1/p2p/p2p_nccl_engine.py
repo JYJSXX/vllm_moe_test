@@ -4,6 +4,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -155,6 +156,7 @@ class P2pNcclEngine:
             # PUT or PUT_ASYNC
             # tensor_id: torch.Tensor
             self.send_queue: deque[SendQueueItem] = deque()
+            self.send_inflight = 0
             if self.send_type == "PUT_ASYNC":
                 self._send_thread = threading.Thread(
                     target=self.send_async, daemon=True
@@ -198,6 +200,67 @@ class P2pNcclEngine:
             self.buffer_size_threshold,
             self.nccl_num_channels,
         )
+
+    @staticmethod
+    def _split_tensor_id(tensor_id: str) -> tuple[str, str] | None:
+        parts = tensor_id.split("#", 1)
+        if len(parts) != 2:
+            return None
+        return parts[0], parts[1]
+
+    @staticmethod
+    def _layer_index(layer_name: str) -> str | None:
+        match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", layer_name)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _request_match_key(request_id: str) -> str:
+        match = re.match(r"^(.*-\d+)-[0-9a-fA-F]{8}$", request_id)
+        if match:
+            return match.group(1)
+        return request_id
+
+    def _find_compatible_tensor_id(self, tensor_id: str) -> str | None:
+        parsed = self._split_tensor_id(tensor_id)
+        if parsed is None:
+            return None
+
+        request_id, layer_name = parsed
+        request_match_key = self._request_match_key(request_id)
+        layer_idx = self._layer_index(layer_name)
+        if layer_idx is None:
+            return None
+
+        candidates: list[str] = []
+        for candidate in self.recv_store:
+            candidate_parsed = self._split_tensor_id(candidate)
+            if candidate_parsed is None:
+                continue
+            candidate_request_id, candidate_layer_name = candidate_parsed
+            if self._request_match_key(candidate_request_id) != request_match_key:
+                continue
+            if self._layer_index(candidate_layer_name) == layer_idx:
+                candidates.append(candidate)
+
+        if len(candidates) == 1:
+            logger.warning(
+                "Using compatible tensor_id:%s for expected tensor_id:%s, "
+                "rank:%d",
+                candidates[0],
+                tensor_id,
+                self.rank,
+            )
+            return candidates[0]
+
+        if len(candidates) > 1:
+            logger.warning(
+                "Found multiple compatible tensor ids for expected "
+                "tensor_id:%s, candidates:%s, rank:%d",
+                tensor_id,
+                candidates[:5],
+                self.rank,
+            )
+        return None
 
     def create_connect(self, remote_address: str | None = None):
         assert remote_address is not None
@@ -312,9 +375,29 @@ class P2pNcclEngine:
     ) -> torch.Tensor:
         if self.send_type == "PUT" or self.send_type == "PUT_ASYNC":
             start_time = time.time()
+            last_log_time = start_time
             with self.recv_store_cv:
                 while tensor_id not in self.recv_store:
-                    self.recv_store_cv.wait()
+                    compatible_tensor_id = self._find_compatible_tensor_id(tensor_id)
+                    if compatible_tensor_id is not None:
+                        tensor_id = compatible_tensor_id
+                        break
+
+                    self.recv_store_cv.wait(timeout=30)
+                    now = time.time()
+                    if now - last_log_time >= 30:
+                        sample_tensor_ids = list(self.recv_store)[:5]
+                        logger.warning(
+                            "Waiting for tensor_id:%s from %s for %.1fs, "
+                            "rank:%d, received_tensors:%d, sample:%s",
+                            tensor_id,
+                            remote_address,
+                            now - start_time,
+                            self.rank,
+                            len(self.recv_store),
+                            sample_tensor_ids,
+                        )
+                        last_log_time = now
                 tensor = self.recv_store[tensor_id]
 
             if tensor is not None:
@@ -479,16 +562,36 @@ class P2pNcclEngine:
                 while not self.send_queue:
                     self.send_queue_cv.wait()
                 item = self.send_queue.popleft()
-                if not self.send_queue:
-                    self.send_queue_cv.notify()
-            self.send_sync(item)
+                self.send_inflight += 1
+            try:
+                self.send_sync(item)
+            except Exception:
+                logger.exception(
+                    "Failed to send tensor_id:%s to %s, rank:%d",
+                    item.tensor_id,
+                    item.remote_address,
+                    self.rank,
+                )
+            finally:
+                with self.send_queue_cv:
+                    self.send_inflight -= 1
+                    if not self.send_queue and self.send_inflight == 0:
+                        self.send_queue_cv.notify_all()
 
     def wait_for_sent(self):
         if self.send_type == "PUT_ASYNC":
             start_time = time.time()
             with self.send_queue_cv:
-                while self.send_queue:
-                    self.send_queue_cv.wait()
+                while self.send_queue or self.send_inflight:
+                    self.send_queue_cv.wait(timeout=30)
+                    if time.time() - start_time >= 30:
+                        logger.warning(
+                            "Waiting for PUT_ASYNC sends: queue=%d, "
+                            "inflight=%d, rank:%d",
+                            len(self.send_queue),
+                            self.send_inflight,
+                            self.rank,
+                        )
             duration = time.time() - start_time
             logger.debug(
                 "🚧[PUT_ASYNC]It took %.3fms to wait for the send_queue"
@@ -555,14 +658,27 @@ class P2pNcclEngine:
         for request_id in finished_req_ids:
             for layer_name in no_compile_layers:
                 tensor_id = request_id + "#" + layer_name
-                if tensor_id in self.recv_store:
-                    with self.recv_store_cv:
-                        tensor = self.recv_store.pop(tensor_id, None)
-                        self.send_request_id_to_tensor_ids.pop(request_id, None)
-                        self.recv_request_id_to_tensor_ids.pop(request_id, None)
-                    if isinstance(tensor, tuple):
-                        addr, _, _ = tensor
-                        self.pool.free(addr)
+                with self.recv_store_cv:
+                    stored_tensor_id = tensor_id
+                    if stored_tensor_id not in self.recv_store:
+                        compatible_tensor_id = self._find_compatible_tensor_id(
+                            tensor_id
+                        )
+                        if compatible_tensor_id is None:
+                            continue
+                        stored_tensor_id = compatible_tensor_id
+
+                    tensor = self.recv_store.pop(stored_tensor_id, None)
+                    stored_request_id = stored_tensor_id.split("#", 1)[0]
+                    self.send_request_id_to_tensor_ids.pop(request_id, None)
+                    self.recv_request_id_to_tensor_ids.pop(request_id, None)
+                    if stored_request_id != request_id:
+                        self.send_request_id_to_tensor_ids.pop(stored_request_id, None)
+                        self.recv_request_id_to_tensor_ids.pop(stored_request_id, None)
+
+                if isinstance(tensor, tuple):
+                    addr, _, _ = tensor
+                    self.pool.free(addr)
 
         # TODO:Retrieve requests that have already sent the KV cache.
         finished_sending: set[str] = set()

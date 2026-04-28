@@ -55,6 +55,40 @@ def test_disabled_layer_profiler_is_noop(monkeypatch):
     assert calls == ["body"]
 
 
+def test_layer_profiler_selects_one_layer_per_step():
+    profiling.set_enable_profile(False)
+    profiling.set_enable_profile(True)
+    try:
+        profiling.reset_step_profilers()
+        profiling.begin_step_profilers({})
+        assert (
+            profiling.update_layer_profiler(0, object())
+            is profiling._TORCH_LAYER_PROFILER
+        )
+        assert profiling.update_layer_profiler(1, object()) is profiling._NULL_PROFILER
+        assert profiling.update_layer_profiler(2, object()) is profiling._NULL_PROFILER
+
+        profiling.reset_step_profilers()
+        profiling.begin_step_profilers({})
+        assert profiling.update_layer_profiler(0, object()) is profiling._NULL_PROFILER
+        assert (
+            profiling.update_layer_profiler(1, object())
+            is profiling._TORCH_LAYER_PROFILER
+        )
+        assert profiling.update_layer_profiler(2, object()) is profiling._NULL_PROFILER
+
+        profiling.reset_step_profilers()
+        profiling.begin_step_profilers({})
+        assert profiling.update_layer_profiler(0, object()) is profiling._NULL_PROFILER
+        assert profiling.update_layer_profiler(1, object()) is profiling._NULL_PROFILER
+        assert (
+            profiling.update_layer_profiler(2, object())
+            is profiling._TORCH_LAYER_PROFILER
+        )
+    finally:
+        profiling.set_enable_profile(False)
+
+
 def test_profiled_events_are_limited_to_requested_torch_ranges():
     assert set(profiling.MoeLayerProfiledEvents) == {
         profiling.MoeLayerProfiledEvents.ATTENTION,

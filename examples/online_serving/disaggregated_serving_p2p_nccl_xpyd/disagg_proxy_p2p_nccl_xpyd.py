@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import argparse
 import os
 import socket
 import threading
@@ -21,6 +22,33 @@ prefill_cv = threading.Condition()
 decode_cv = threading.Condition()
 
 DEFAULT_PING_SECONDS = 5
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="vLLM P2P NCCL XpYd proxy")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("PD_PROXY_HOST", "0.0.0.0"),
+        help="HTTP proxy host.",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PD_PROXY_PORT", "10001")),
+        help="HTTP proxy port.",
+    )
+    parser.add_argument(
+        "--discovery-host",
+        default=os.environ.get("P2P_DISCOVERY_HOST", "0.0.0.0"),
+        help="P2P service-discovery host.",
+    )
+    parser.add_argument(
+        "--discovery-port",
+        type=int,
+        default=int(os.environ.get("P2P_DISCOVERY_PORT", "30001")),
+        help="P2P service-discovery port.",
+    )
+    return parser.parse_args()
 
 
 def _remove_oldest_instances(instances: dict[str, Any]) -> None:
@@ -185,6 +213,7 @@ async def handle_request():
 
 
 if __name__ == "__main__":
-    t = start_service_discovery("0.0.0.0", 30001)
-    app.run(host="0.0.0.0", port=10001)
+    args = parse_args()
+    t = start_service_discovery(args.discovery_host, args.discovery_port)
+    app.run(host=args.host, port=args.port)
     t.join()
