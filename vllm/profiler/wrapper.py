@@ -3,7 +3,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager
 from typing import Literal
 
 import torch
@@ -40,6 +40,7 @@ class WorkerProfiler(ABC):
         # Track when the profiler is actually running
         self._profiling_for_iters = 0
         self._running = False
+        self._stop_pending = False
 
     @abstractmethod
     def _start(self) -> None:
@@ -104,15 +105,18 @@ class WorkerProfiler(ABC):
         if (
             self._max_iters > 0
             and self._running
-            and self._profiling_for_iters > self._max_iters
+            and self._profiling_for_iters >= self._max_iters
         ):
-            # Automatically stop the profiler after max iters
-            # will be marked as not running, but leave as active so that stop
-            # can clean up properly
+            # Defer the stop until the current worker execution context exits.
+            # Stopping the torch profiler can synchronously export traces and
+            # compute summaries; doing that before execute_model can leave peer
+            # ranks waiting in collectives.
             logger.info_once(
-                "Max profiling iterations reached. Stopping profiler...", scope="local"
+                "Max profiling iterations reached. "
+                "Stopping profiler after current worker step...",
+                scope="local",
             )
-            self._call_stop()
+            self._stop_pending = True
             return
 
     def _profiler_step(self) -> bool:
@@ -135,6 +139,7 @@ class WorkerProfiler(ABC):
         self._active = False
         self._active_iteration_count = 0
         self._profiling_for_iters = 0
+        self._stop_pending = False
 
         if self._running:
             self._call_stop()
@@ -147,7 +152,22 @@ class WorkerProfiler(ABC):
 
     def annotate_context_manager(self, name: str):
         """Return a context manager to annotate profiler traces."""
-        return nullcontext()
+
+        @contextmanager
+        def maybe_stop_after_context():
+            try:
+                yield
+            finally:
+                self._stop_if_pending()
+
+        return maybe_stop_after_context()
+
+    def _stop_if_pending(self) -> None:
+        if not self._stop_pending:
+            return
+        self._stop_pending = False
+        if self._running:
+            self._call_stop()
 
 
 TorchProfilerActivity = Literal["CPU", "CUDA", "XPU"]
@@ -290,7 +310,15 @@ class TorchProfilerWrapper(WorkerProfiler):
 
     @override
     def annotate_context_manager(self, name: str):
-        return torch.profiler.record_function(name)
+        @contextmanager
+        def record_and_maybe_stop():
+            try:
+                with torch.profiler.record_function(name):
+                    yield
+            finally:
+                self._stop_if_pending()
+
+        return record_and_maybe_stop()
 
 
 class CudaProfilerWrapper(WorkerProfiler):
@@ -311,4 +339,12 @@ class CudaProfilerWrapper(WorkerProfiler):
 
     @override
     def annotate_context_manager(self, name: str):
-        return torch.cuda.nvtx.range(name)
+        @contextmanager
+        def range_and_maybe_stop():
+            try:
+                with torch.cuda.nvtx.range(name):
+                    yield
+            finally:
+                self._stop_if_pending()
+
+        return range_and_maybe_stop()

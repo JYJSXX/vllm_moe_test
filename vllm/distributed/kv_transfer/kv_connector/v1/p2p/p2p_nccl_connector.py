@@ -430,12 +430,17 @@ class P2pNcclConnector(KVConnectorBase_V1):
             if self.is_producer:
                 num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
                 num_tokens = num_scheduled_tokens + num_computed_tokens
-                assert req_id in self.chunked_prefill
-                assert new_block_ids is not None
-                block_ids = new_block_ids[0]
-                if not resumed_from_preemption:
-                    block_ids = self.chunked_prefill[req_id][0] + block_ids
-                prompt_token_ids = self.chunked_prefill[req_id][1]
+                if req_id not in self.chunked_prefill:
+                    continue
+
+                existing_block_ids, prompt_token_ids = self.chunked_prefill[req_id]
+                if new_block_ids is None or len(new_block_ids) == 0:
+                    block_ids = existing_block_ids
+                elif resumed_from_preemption:
+                    block_ids = new_block_ids[0]
+                else:
+                    block_ids = existing_block_ids + new_block_ids[0]
+
                 assert prompt_token_ids is not None
                 # the request's prompt is chunked prefill again
                 if num_tokens < len(prompt_token_ids):

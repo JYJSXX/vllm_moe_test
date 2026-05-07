@@ -14,16 +14,16 @@ export no_proxy="${no_proxy:-${NO_PROXY}}"
 PROXY_PORT="${PROXY_PORT:-8000}"
 P2P_PROXY_PORT="${P2P_PROXY_PORT:-30001}"
 
-PREFILL_INSTANCE_GPUS="${PREFILL_INSTANCE_GPUS:-0,1;2,3}"
-DECODE_INSTANCE_GPUS="${DECODE_INSTANCE_GPUS:-4,5;6,7}"
-PREFILL_PORTS="${PREFILL_PORTS:-8100,8101}"
-DECODE_PORTS="${DECODE_PORTS:-8200,8201}"
-PREFILL_KV_PORTS="${PREFILL_KV_PORTS:-14579,14581}"
-DECODE_KV_PORTS="${DECODE_KV_PORTS:-14679,14681}"
+PREFILL_INSTANCE_GPUS="${PREFILL_INSTANCE_GPUS:-0,1,2,3}"
+DECODE_INSTANCE_GPUS="${DECODE_INSTANCE_GPUS:-4,5,6,7}"
+PREFILL_PORTS="${PREFILL_PORTS:-8100}"
+DECODE_PORTS="${DECODE_PORTS:-8200}"
+PREFILL_KV_PORTS="${PREFILL_KV_PORTS:-14579}"
+DECODE_KV_PORTS="${DECODE_KV_PORTS:-14679}"
 PREFILL_TP_SIZE="${PREFILL_TP_SIZE:-2}"
 DECODE_TP_SIZE="${DECODE_TP_SIZE:-2}"
-PREFILL_DP_SIZE=1
-DECODE_DP_SIZE=1
+PREFILL_DP_SIZE="${PREFILL_DP_SIZE:-2}"
+DECODE_DP_SIZE="${DECODE_DP_SIZE:-2}"
 PREFILL_KV_PARALLEL_SIZE="${PREFILL_KV_PARALLEL_SIZE:-2}"
 DECODE_KV_PARALLEL_SIZE="${DECODE_KV_PARALLEL_SIZE:-2}"
 
@@ -31,6 +31,9 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-35000}"
 KV_BUFFER_SIZE="${KV_BUFFER_SIZE:-1e10}"
 P2P_SEND_TYPE="${P2P_SEND_TYPE:-PUT}"
 PROFILER_MAX_ITERATIONS="${PROFILER_MAX_ITERATIONS:-20}"
+PROFILER_WITH_STACK="${PROFILER_WITH_STACK:-false}"
+PROFILER_USE_GZIP="${PROFILER_USE_GZIP:-false}"
+PROFILER_DUMP_CUDA_TIME_TOTAL="${PROFILER_DUMP_CUDA_TIME_TOTAL:-false}"
 AUTO_START_PROFILE="${AUTO_START_PROFILE:-1}"
 
 TRACE_ROOT="${TRACE_ROOT:-traces/torch}"
@@ -116,6 +119,9 @@ COMMON_ARGS=(
     --profiler-config.profiler torch
     --profiler-config.max_iterations "${PROFILER_MAX_ITERATIONS}"
     --profiler-config.ignore_frontend true
+    --profiler-config.torch_profiler_with_stack "${PROFILER_WITH_STACK}"
+    --profiler-config.torch_profiler_use_gzip "${PROFILER_USE_GZIP}"
+    --profiler-config.torch_profiler_dump_cuda_time_total "${PROFILER_DUMP_CUDA_TIME_TOTAL}"
 )
 
 make_kv_config() {
@@ -149,6 +155,11 @@ validate_same_length "PREFILL_KV_PORTS" "${#PREFILL_GPU_ARRAY[@]}" "${#PREFILL_K
 validate_same_length "DECODE_PORTS" "${#DECODE_GPU_ARRAY[@]}" "${#DECODE_PORT_ARRAY[@]}"
 validate_same_length "DECODE_KV_PORTS" "${#DECODE_GPU_ARRAY[@]}" "${#DECODE_KV_PORT_ARRAY[@]}"
 
+if [[ "${PREFILL_DP_SIZE}" != "${DECODE_DP_SIZE}" ]]; then
+    echo "PREFILL_DP_SIZE and DECODE_DP_SIZE must match for P2P DP routing" >&2
+    exit 1
+fi
+
 check_port_free "${PROXY_PORT}"
 check_port_free "${P2P_PROXY_PORT}"
 for port in "${PREFILL_PORT_ARRAY[@]}"; do
@@ -158,10 +169,16 @@ for port in "${DECODE_PORT_ARRAY[@]}"; do
     check_port_free "${port}"
 done
 for kv_port in "${PREFILL_KV_PORT_ARRAY[@]}"; do
-    check_port_range_free "${kv_port}" "${PREFILL_TP_SIZE}" "prefill KV"
+    check_port_range_free \
+        "${kv_port}" \
+        "$((PREFILL_TP_SIZE * PREFILL_DP_SIZE))" \
+        "prefill KV"
 done
 for kv_port in "${DECODE_KV_PORT_ARRAY[@]}"; do
-    check_port_range_free "${kv_port}" "${DECODE_TP_SIZE}" "decode KV"
+    check_port_range_free \
+        "${kv_port}" \
+        "$((DECODE_TP_SIZE * DECODE_DP_SIZE))" \
+        "decode KV"
 done
 
 echo "Starting PD proxy on port ${PROXY_PORT}, discovery port ${P2P_PROXY_PORT}"
@@ -170,6 +187,7 @@ echo "Starting PD proxy on port ${PROXY_PORT}, discovery port ${P2P_PROXY_PORT}"
     --port "${PROXY_PORT}" \
     --discovery-host "${HOST}" \
     --discovery-port "${P2P_PROXY_PORT}" \
+    --data-parallel-size "${PREFILL_DP_SIZE}" \
     >"${LOG_ROOT}/proxy.log" 2>&1 &
 PIDS+=("$!")
 
@@ -178,7 +196,7 @@ for i in "${!PREFILL_GPU_ARRAY[@]}"; do
     kv_port="${PREFILL_KV_PORT_ARRAY[$i]}"
     kv_config="$(make_kv_config kv_producer 0 "${PREFILL_KV_PARALLEL_SIZE}" "${kv_port}" "${port}")"
 
-    echo "Starting prefill $((i + 1)) on port ${port}, KV port ${kv_port}, GPUs ${PREFILL_GPU_ARRAY[$i]}, TP ${PREFILL_TP_SIZE}"
+    echo "Starting prefill $((i + 1)) on port ${port}, KV port ${kv_port}, GPUs ${PREFILL_GPU_ARRAY[$i]}, TP ${PREFILL_TP_SIZE}, DP ${PREFILL_DP_SIZE}"
     CUDA_VISIBLE_DEVICES="${PREFILL_GPU_ARRAY[$i]}" "${VLLM_BIN}" serve \
         "${COMMON_ARGS[@]}" \
         --port "${port}" \
@@ -195,7 +213,7 @@ for i in "${!DECODE_GPU_ARRAY[@]}"; do
     kv_port="${DECODE_KV_PORT_ARRAY[$i]}"
     kv_config="$(make_kv_config kv_consumer 1 "${DECODE_KV_PARALLEL_SIZE}" "${kv_port}" "${port}")"
 
-    echo "Starting decode $((i + 1)) on port ${port}, KV port ${kv_port}, GPUs ${DECODE_GPU_ARRAY[$i]}, TP ${DECODE_TP_SIZE}"
+    echo "Starting decode $((i + 1)) on port ${port}, KV port ${kv_port}, GPUs ${DECODE_GPU_ARRAY[$i]}, TP ${DECODE_TP_SIZE}, DP ${DECODE_DP_SIZE}"
     CUDA_VISIBLE_DEVICES="${DECODE_GPU_ARRAY[$i]}" "${VLLM_BIN}" serve \
         "${COMMON_ARGS[@]}" \
         --port "${port}" \

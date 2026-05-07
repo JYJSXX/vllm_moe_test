@@ -253,18 +253,18 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            with profiler.time(MoeLayerProfiledEvents.TP_COMM):
-                final_hidden_states = tensor_model_parallel_all_gather(
-                    final_hidden_states, 0
-                )
+            # with profiler.time(MoeLayerProfiledEvents.TP_COMM):
+            final_hidden_states = tensor_model_parallel_all_gather(
+                final_hidden_states, 0
+            )
             final_hidden_states = final_hidden_states[:num_tokens]
         elif self.tp_size > 1:
-            with profiler.time(MoeLayerProfiledEvents.TP_COMM):
-                final_hidden_states = (
-                    self.experts.maybe_all_reduce_tensor_model_parallel(  # noqa E501
-                        final_hidden_states
-                    )
+            # with profiler.time(MoeLayerProfiledEvents.TP_COMM):
+            final_hidden_states = (
+                self.experts.maybe_all_reduce_tensor_model_parallel(  # noqa E501
+                    final_hidden_states
                 )
+            )
 
         # return to 1d if input is 1d
         return final_hidden_states.squeeze(0) if is_input_1d else final_hidden_states
@@ -370,8 +370,8 @@ class Qwen3MoeAttention(nn.Module):
         k_by_head = self.k_norm(k_by_head)
         k = k_by_head.view(k.shape)
         q, k = self.rotary_emb(positions, q, k)
-        with profiler.time(MoeLayerProfiledEvents.ATTENTION):
-            attn_output = self.attn(q, k, v)
+        # with profiler.time(MoeLayerProfiledEvents.ATTENTION):
+        attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
         if get_tensor_model_parallel_world_size() > 1:
             with profiler.time(MoeLayerProfiledEvents.TP_COMM):
@@ -451,17 +451,19 @@ class Qwen3MoeDecoderLayer(nn.Module):
                 )
         else:
             clear_layer_profiler()
-
+        profiler = get_layer_profiler()
         # Self Attention
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
+        
+        with profiler.time(MoeLayerProfiledEvents.ATTENTION):
+            hidden_states = self.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

@@ -48,6 +48,12 @@ def parse_args():
         default=int(os.environ.get("P2P_DISCOVERY_PORT", "30001")),
         help="P2P service-discovery port.",
     )
+    parser.add_argument(
+        "--data-parallel-size",
+        type=int,
+        default=int(os.environ.get("P2P_DATA_PARALLEL_SIZE", "1")),
+        help="Data parallel size shared by the prefill and decode backends.",
+    )
     return parser.parse_args()
 
 
@@ -132,12 +138,14 @@ def random_uuid() -> str:
     return str(uuid.uuid4().hex)
 
 
-async def forward_request(url, data, request_id):
+async def forward_request(url, data, request_id, data_parallel_rank=None):
     async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
         headers = {
             "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
             "X-Request-Id": request_id,
         }
+        if data_parallel_rank is not None:
+            headers["X-data-parallel-rank"] = str(data_parallel_rank)
         async with session.post(url=url, json=data, headers=headers) as response:
             if response.status == 200:
                 if True:
@@ -163,20 +171,29 @@ async def handle_request():
         global count
         global prefill_instances
         global prefill_cv
+        request_index = count
+
         with prefill_cv:
             prefill_list = list(prefill_instances.items())
-            prefill_addr, prefill_zmq_addr = prefill_list[count % len(prefill_list)]
+            prefill_addr, prefill_zmq_addr = prefill_list[
+                request_index % len(prefill_list)
+            ]
             prefill_zmq_addr = prefill_zmq_addr[0]
 
         global decode_instances
         global decode_cv
         with decode_cv:
             decode_list = list(decode_instances.items())
-            decode_addr, decode_zmq_addr = decode_list[count % len(decode_list)]
+            decode_addr, decode_zmq_addr = decode_list[request_index % len(decode_list)]
             decode_zmq_addr = decode_zmq_addr[0]
 
+        data_parallel_rank = None
+        if app.config["DATA_PARALLEL_SIZE"] > 1:
+            data_parallel_rank = request_index % app.config["DATA_PARALLEL_SIZE"]
+
         print(
-            f"handle_request count: {count}, [HTTP:{prefill_addr}, "
+            f"handle_request count: {count}, dp_rank: {data_parallel_rank}, "
+            f"[HTTP:{prefill_addr}, "
             f"ZMQ:{prefill_zmq_addr}] 👉 [HTTP:{decode_addr}, "
             f"ZMQ:{decode_zmq_addr}]"
         )
@@ -189,13 +206,19 @@ async def handle_request():
 
         # finish prefill
         async for _ in forward_request(
-            f"http://{prefill_addr}{request.path}", prefill_request, request_id
+            f"http://{prefill_addr}{request.path}",
+            prefill_request,
+            request_id,
+            data_parallel_rank,
         ):
             continue
 
         # return decode
         generator = forward_request(
-            f"http://{decode_addr}{request.path}", original_request_data, request_id
+            f"http://{decode_addr}{request.path}",
+            original_request_data,
+            request_id,
+            data_parallel_rank,
         )
         response = await make_response(generator)
         response.timeout = None
@@ -214,6 +237,7 @@ async def handle_request():
 
 if __name__ == "__main__":
     args = parse_args()
+    app.config["DATA_PARALLEL_SIZE"] = args.data_parallel_size
     t = start_service_discovery(args.discovery_host, args.discovery_port)
     app.run(host=args.host, port=args.port)
     t.join()

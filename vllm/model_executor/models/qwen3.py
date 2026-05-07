@@ -104,7 +104,7 @@ class Qwen3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
-        self.o_proj = RowParallelLinear(
+        self.o_proj =  (
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=False,
