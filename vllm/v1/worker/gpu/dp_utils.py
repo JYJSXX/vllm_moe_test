@@ -39,7 +39,8 @@ def sync_cudagraph_and_dp_padding(
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
-    dist.all_reduce(tensor, group=group)
+    with torch.profiler.record_function("all_reduce_sync_cudagraph_and_dp_padding"):
+        dist.all_reduce(tensor, group=group)
 
     num_tokens_across_dp = tensor[0]
     cg_mode_across_dp = tensor[1]

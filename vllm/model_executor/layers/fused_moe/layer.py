@@ -312,6 +312,10 @@ class FusedMoE(CustomOp):
             sp_size_=self.sp_size,
             vllm_parallel_config=vllm_config.parallel_config,
         )
+        logger.info_once(f"tp_size: {self.moe_parallel_config.tp_size}")
+        logger.info_once(f"pcp_size: {self.moe_parallel_config.pcp_size}")
+        logger.info_once(f"dp_size: {self.moe_parallel_config.dp_size}")
+        logger.info_once(f"sp_size: {self.moe_parallel_config.sp_size}")
 
         assert self.moe_parallel_config.is_sequence_parallel == is_sequence_parallel
 

@@ -438,19 +438,16 @@ class Qwen3MoeDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if isinstance(self.mlp, Qwen3MoeSparseMoeBlock):
-            attn_metadata = get_forward_context().attn_metadata
-            if attn_metadata is None:
-                clear_layer_profiler()
-            else:
-                update_layer_profiler(
-                    layer_idx=self.layer_idx,
-                    attn_metadata=attn_metadata[  # pyrefly: ignore
-                        self.self_attn.attn.layer_name
-                    ],
-                )
-        else:
+        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None:
             clear_layer_profiler()
+        else:
+            update_layer_profiler(
+                layer_idx=self.layer_idx,
+                attn_metadata=attn_metadata[  # pyrefly: ignore
+                    self.self_attn.attn.layer_name
+                ],
+            )
         profiler = get_layer_profiler()
         # Self Attention
         if residual is None:

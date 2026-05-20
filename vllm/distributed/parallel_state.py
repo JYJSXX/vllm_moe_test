@@ -2021,7 +2021,8 @@ def in_the_same_node_as(
             shm.unlink()
 
     if isinstance(pg, ProcessGroup):
-        torch.distributed.all_reduce(is_in_the_same_node, group=pg)
+        with torch.profiler.record_function("all_reduce_in_the_same_node"):
+            torch.distributed.all_reduce(is_in_the_same_node, group=pg)
         aggregated_data = is_in_the_same_node
     else:
         aggregated_data = torch.zeros_like(is_in_the_same_node)

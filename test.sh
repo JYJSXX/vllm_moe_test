@@ -12,8 +12,8 @@
 vllm bench serve \
     --model ../models/Qwen3/Qwen3-30B-A3B \
     --dataset-name custom \
-    --dataset-path ./mixed_pool_bucketed.jsonl \
-    --num-prompts 64
+    --dataset-path ./dataset_32_mixed_prompt_lengths.jsonl \
+    --num-prompts 32
     # --random-input-len 1024 \
     # --random-output-len 128 \
     # --random-range-ratio 0.25 \

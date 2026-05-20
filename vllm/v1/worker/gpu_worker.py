@@ -734,6 +734,12 @@ class Worker(WorkerBase):
                 "(",
                 str(iteration_details.num_generation_tokens),
                 ")",
+                "_prefix_",
+                str(iteration_details.num_prefix_requests),
+                "(",
+                str(iteration_details.num_prefix_tokens),
+                ")_max_",
+                str(iteration_details.max_prefix_tokens),
             ]
         )
         return self.profiler.annotate_context_manager(annotation)

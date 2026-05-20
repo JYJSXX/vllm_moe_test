@@ -453,12 +453,18 @@ class IterationDetails:
     num_ctx_tokens: int
     num_generation_requests: int
     num_generation_tokens: int
+    num_prefix_requests: int
+    num_prefix_tokens: int
+    max_prefix_tokens: int
 
     def __repr__(self) -> str:
         return f"IterationDetails(num_ctx_requests={self.num_ctx_requests},\
                  num_ctx_tokens={self.num_ctx_tokens}, \
                  num_generation_requests={self.num_generation_requests}, \
-                 num_generation_tokens={self.num_generation_tokens})"
+                 num_generation_tokens={self.num_generation_tokens}, \
+                 num_prefix_requests={self.num_prefix_requests}, \
+                 num_prefix_tokens={self.num_prefix_tokens}, \
+                 max_prefix_tokens={self.max_prefix_tokens})"
 
 
 def compute_iteration_details(scheduler_output: SchedulerOutput) -> IterationDetails:
@@ -473,14 +479,27 @@ def compute_iteration_details(scheduler_output: SchedulerOutput) -> IterationDet
 
     Returns:
         An IterationDetails object containing the number of
-        context/generation requests and tokens.
+        context/generation requests and tokens, plus scheduled-request prefix
+        token counts.
     """
     num_context_requests = 0
     num_context_tokens = 0
     num_generation_requests = 0
     num_generation_tokens = 0
     new_req_ids = {new_req.req_id for new_req in scheduler_output.scheduled_new_reqs}
+    num_computed_tokens_by_req = {
+        new_req.req_id: new_req.num_computed_tokens
+        for new_req in scheduler_output.scheduled_new_reqs
+    }
+    num_computed_tokens_by_req.update(
+        zip(
+            scheduler_output.scheduled_cached_reqs.req_ids,
+            scheduler_output.scheduled_cached_reqs.num_computed_tokens,
+        )
+    )
+    prefix_token_counts: list[int] = []
     for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+        prefix_token_counts.append(num_computed_tokens_by_req.get(req_id, 0))
         if scheduler_output.scheduled_cached_reqs.is_context_phase(req_id) or (
             req_id in new_req_ids
         ):
@@ -494,4 +513,7 @@ def compute_iteration_details(scheduler_output: SchedulerOutput) -> IterationDet
         num_context_tokens,
         num_generation_requests,
         num_generation_tokens,
+        sum(prefix_tokens > 0 for prefix_tokens in prefix_token_counts),
+        sum(prefix_token_counts),
+        max(prefix_token_counts, default=0),
     )

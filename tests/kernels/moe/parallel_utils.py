@@ -62,7 +62,8 @@ def _worker_parallel_launch(
         device_id=device,
     )
     barrier = torch.tensor([rank], device=device)
-    torch.distributed.all_reduce(barrier)
+    with torch.profiler.record_function("barrier"):
+        torch.distributed.all_reduce(barrier)
 
     try:
         worker(

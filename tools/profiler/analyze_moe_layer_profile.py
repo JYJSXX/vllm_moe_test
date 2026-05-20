@@ -11,22 +11,21 @@ by tools/profiler/merge_gpu_traces.py (for example ``merge_res_prefill.json`` or
 * ``vllm.tp_comm``       -> tensor-parallel communication
 * ``vllm.moe.dispatch``  -> MoE dispatch
 
-Important: profiling.py intentionally profiles only one layer per forward
-iteration/step and rotates the active layer in sorted layer order.  Therefore
-consecutive profiling groups are different iterations, not different layers from
-the same iteration.  The trace ranges do not store the layer index explicitly, so
-this script reconstructs the active layer from iteration order:
+Important: profiling.py records every profiled layer in every forward
+iteration/step.  The trace ranges do not store the layer index explicitly, so
+this script reconstructs the layer from the order of CPU ``vllm.attn_compute``
+anchors:
 
-    iter_idx  = iter_offset + profiled_ordinal
+    iter_idx  = iter_offset + (profiled_ordinal // num_layers)
     layer_idx = first_layer + (profiled_ordinal % num_layers)
-    cycle_idx = profiled_ordinal // num_layers
 
-For example, with 20 layers, ordinal 0 is iter 0 / layer 0, ordinal 1 is
-iter 1 / layer 1, ..., ordinal 20 is iter 20 / layer 0 again.
+For example, with 20 layers, ordinals 0..19 are iter 0 / layers 0..19, ordinals
+20..39 are iter 1 / layers 0..19, and so on.
 
-If the trace contains exactly one full profiling cycle, ``--num-layers`` can be
-omitted and is inferred from the number of CPU ``vllm.attn_compute`` anchors per
-rank/source.  If it contains multiple cycles, pass ``--num-layers`` explicitly.
+If the trace contains exactly one full forward iteration, ``--num-layers`` can
+be omitted and is inferred from the number of CPU ``vllm.attn_compute`` anchors
+per rank/source.  If it contains multiple iterations, pass ``--num-layers``
+explicitly.
 """
 
 from __future__ import annotations
@@ -126,7 +125,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Analyze vLLM profiling.py ranges in merge_res_*.json and report "
-            "per profiled iteration / active layer operator cost percentages."
+            "per iteration / layer operator cost percentages."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -146,9 +145,9 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help=(
-            "Number of layers in the profiling rotation. If omitted, infer from "
-            "the number of CPU attn_compute anchors per source; pass explicitly "
-            "when traces span multiple profiling cycles."
+            "Number of profiled layers per forward step for each source. If "
+            "omitted, infer from the number of CPU attn_compute anchors per "
+            "source; pass explicitly when traces span multiple steps."
         ),
     )
     parser.add_argument(
@@ -223,7 +222,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--strict-num-layers",
         action="store_true",
-        help="Fail if a source has fewer/more attn anchors than expected modulo num_layers.",
+        help="Fail if a source has an incomplete final step modulo num_layers.",
     )
     return parser.parse_args()
 
@@ -309,8 +308,10 @@ def get_arg(event: dict[str, Any], key: str) -> Any:
     return args.get(key) if isinstance(args, dict) else None
 
 
-def source_key_from_event(event: dict[str, Any]) -> tuple[Any, ...]:
-    args = event.get("args") if isinstance(event.get("args"), dict) else {}
+SOURCE_KEY_FIELDS = ("source_file", "role", "dp", "pp", "tp", "dcp", "ep", "rank")
+
+
+def source_key_from_args(args: dict[str, Any]) -> tuple[Any, ...]:
     return (
         args.get("source_file"),
         args.get("role"),
@@ -321,6 +322,20 @@ def source_key_from_event(event: dict[str, Any]) -> tuple[Any, ...]:
         args.get("ep"),
         args.get("rank"),
     )
+
+
+def source_key_from_event(
+    event: dict[str, Any],
+    pid_source_keys: dict[Any, tuple[Any, ...]] | None = None,
+) -> tuple[Any, ...]:
+    args = event.get("args") if isinstance(event.get("args"), dict) else {}
+    if args.get("source_file") is not None:
+        return source_key_from_args(args)
+    if pid_source_keys is not None:
+        source_key = pid_source_keys.get(event.get("pid"))
+        if source_key is not None:
+            return source_key
+    return source_key_from_args(args)
 
 
 def source_label_from_key(key: tuple[Any, ...]) -> str:
@@ -356,6 +371,20 @@ def build_gpu_pid_set(events: list[dict[str, Any]]) -> set[Any]:
         elif name == "thread_name" and label.lower().startswith("stream"):
             gpu_pids.add(pid)
     return gpu_pids
+
+
+def build_pid_source_key_map(events: list[dict[str, Any]]) -> dict[Any, tuple[Any, ...]]:
+    """Map synthetic pids to source metadata from merged trace process events."""
+    pid_source_keys: dict[Any, tuple[Any, ...]] = {}
+    for event in events:
+        if event.get("ph") != "M" or event.get("name") != "process_name":
+            continue
+        pid = event.get("pid")
+        args = event.get("args") if isinstance(event.get("args"), dict) else {}
+        if args.get("source_file") is None:
+            continue
+        pid_source_keys[pid] = source_key_from_args(args)
+    return pid_source_keys
 
 
 def event_interval(event: dict[str, Any]) -> Interval | None:
@@ -400,6 +429,7 @@ def read_logical_events(
         raise ValueError(f"{trace_path}: traceEvents is not a list")
 
     gpu_pids = build_gpu_pid_set(events)
+    pid_source_keys = build_pid_source_key_map(events)
     logical: dict[tuple[Any, ...], LogicalEvent] = {}
     fallback_counter = 0
 
@@ -409,14 +439,14 @@ def read_logical_events(
         name = event.get("name")
         if name not in profile_events:
             continue
-        source_file = str(get_arg(event, "source_file") or "")
+        skey = source_key_from_event(event, pid_source_keys)
+        source_file = str(skey[0] or "")
         if source_regex is not None and not source_regex.search(source_file):
             continue
         interval = event_interval(event)
         if interval is None:
             continue
 
-        skey = source_key_from_event(event)
         external_id = get_arg(event, "External id")
         if external_id is None:
             # record_function normally has External id.  Keep no-id events rather
@@ -477,7 +507,7 @@ def infer_num_layers(
     print(
         f"[warn] --num-layers omitted; inferred num_layers={inferred} from "
         f"per-source CPU {ATTN_EVENT_NAME} counts {sorted(set(counts))}. "
-        "If your trace spans multiple profiling cycles, pass --num-layers explicitly.",
+        "If your trace spans multiple forward steps, pass --num-layers explicitly.",
         file=sys.stderr,
     )
     return inferred
@@ -508,10 +538,11 @@ def analyze_trace(
                 f"{trace_path}: source {source_label_from_key(skey)} has "
                 f"{len(anchors)} anchors, not divisible by num_layers={num_layers}"
             )
-        elif len(anchors) < num_layers:
+        elif len(anchors) % num_layers != 0:
             print(
-                f"[warn] {trace_path}: source {source_label_from_key(skey)} has only "
-                f"{len(anchors)} anchors (< num_layers={num_layers}); layer ids are partial",
+                f"[warn] {trace_path}: source {source_label_from_key(skey)} has "
+                f"{len(anchors)} anchors, not divisible by num_layers={num_layers}; "
+                "the final step has partial layer ids",
                 file=sys.stderr,
             )
 
@@ -565,7 +596,7 @@ def analyze_trace(
                     ep=ep,
                     rank=rank,
                     profiled_ordinal=ordinal,
-                    iter_idx=args.iter_offset + ordinal,
+                    iter_idx=args.iter_offset + ordinal // num_layers,
                     cycle_idx=ordinal // num_layers,
                     layer_idx=args.first_layer + ordinal % num_layers,
                     raw_events=raw_count,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
+rm -r ./traces
+mkdir traces
 MODEL_NAME="${MODEL_NAME:-../models/Qwen3/Qwen3-30B-A3B}"
 VLLM_BIN="${VLLM_BIN:-$(command -v vllm)}"
 PYTHON_BIN="${PYTHON_BIN:-$(dirname "${VLLM_BIN}")/python}"
@@ -20,17 +21,20 @@ PREFILL_PORTS="${PREFILL_PORTS:-8100}"
 DECODE_PORTS="${DECODE_PORTS:-8200}"
 PREFILL_KV_PORTS="${PREFILL_KV_PORTS:-14579}"
 DECODE_KV_PORTS="${DECODE_KV_PORTS:-14679}"
-PREFILL_TP_SIZE="${PREFILL_TP_SIZE:-2}"
-DECODE_TP_SIZE="${DECODE_TP_SIZE:-2}"
-PREFILL_DP_SIZE="${PREFILL_DP_SIZE:-2}"
-DECODE_DP_SIZE="${DECODE_DP_SIZE:-2}"
+PREFILL_TP_SIZE="${PREFILL_TP_SIZE:-1}"
+DECODE_TP_SIZE="${DECODE_TP_SIZE:-1}"
+PREFILL_DP_SIZE="${PREFILL_DP_SIZE:-4}"
+DECODE_DP_SIZE="${DECODE_DP_SIZE:-4}"
 PREFILL_KV_PARALLEL_SIZE="${PREFILL_KV_PARALLEL_SIZE:-2}"
 DECODE_KV_PARALLEL_SIZE="${DECODE_KV_PARALLEL_SIZE:-2}"
 
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-35000}"
-KV_BUFFER_SIZE="${KV_BUFFER_SIZE:-1e10}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.9}"
+PREFILL_GPU_MEMORY_UTILIZATION="${PREFILL_GPU_MEMORY_UTILIZATION:-${GPU_MEMORY_UTILIZATION}}"
+DECODE_GPU_MEMORY_UTILIZATION="${DECODE_GPU_MEMORY_UTILIZATION:-0.85}"
+KV_BUFFER_SIZE="${KV_BUFFER_SIZE:-536870912}"
 P2P_SEND_TYPE="${P2P_SEND_TYPE:-PUT}"
-PROFILER_MAX_ITERATIONS="${PROFILER_MAX_ITERATIONS:-20}"
+PROFILER_MAX_ITERATIONS="${PROFILER_MAX_ITERATIONS:-100}"
 PROFILER_WITH_STACK="${PROFILER_WITH_STACK:-false}"
 PROFILER_USE_GZIP="${PROFILER_USE_GZIP:-false}"
 PROFILER_DUMP_CUDA_TIME_TOTAL="${PROFILER_DUMP_CUDA_TIME_TOTAL:-false}"
@@ -200,8 +204,10 @@ for i in "${!PREFILL_GPU_ARRAY[@]}"; do
     CUDA_VISIBLE_DEVICES="${PREFILL_GPU_ARRAY[$i]}" "${VLLM_BIN}" serve \
         "${COMMON_ARGS[@]}" \
         --port "${port}" \
+        --no-enable-chunked-prefill \
         --data-parallel-size "${PREFILL_DP_SIZE}" \
         --tensor-parallel-size "${PREFILL_TP_SIZE}" \
+        --gpu-memory-utilization "${PREFILL_GPU_MEMORY_UTILIZATION}" \
         --kv-transfer-config "${kv_config}" \
         --profiler-config.torch_profiler_dir "${TRACE_ROOT}/prefill_${i}" \
         >"${LOG_ROOT}/prefill_${i}.log" 2>&1 &
@@ -219,6 +225,7 @@ for i in "${!DECODE_GPU_ARRAY[@]}"; do
         --port "${port}" \
         --data-parallel-size "${DECODE_DP_SIZE}" \
         --tensor-parallel-size "${DECODE_TP_SIZE}" \
+        --gpu-memory-utilization "${DECODE_GPU_MEMORY_UTILIZATION}" \
         --kv-transfer-config "${kv_config}" \
         --profiler-config.torch_profiler_dir "${TRACE_ROOT}/decode_${i}" \
         >"${LOG_ROOT}/decode_${i}.log" 2>&1 &

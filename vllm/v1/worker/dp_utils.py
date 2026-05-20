@@ -5,7 +5,7 @@
 import numpy as np
 import torch
 import torch.distributed as dist
-
+import traceback
 from vllm.config import ParallelConfig
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.logger import init_logger
@@ -51,7 +51,11 @@ def _run_ar(
     tensor[1][dp_rank] = padded_num_tokens_per_ubatch
     tensor[2][dp_rank] = 1 if should_ubatch else 0
     tensor[3][dp_rank] = cudagraph_mode
-    dist.all_reduce(tensor, group=group)
+    # traceback.print_stack()
+    with torch.profiler.record_function(
+        "vllm:dp:coordinate_batch_across_dp:all_reduce"
+    ):
+        dist.all_reduce(tensor, group=group)
     return tensor
 
 
@@ -125,6 +129,7 @@ def _synchronize_dp_ranks(
 
     """
     assert num_tokens_padded >= num_tokens_unpadded
+    # return False, num_tokens_padded, 0
 
     # Coordinate between the DP ranks via an All Reduce
     # to determine the total number of tokens that each rank
@@ -158,7 +163,7 @@ def _synchronize_dp_ranks(
         tensor,
         should_dp_pad,
     )
-
+    # logger.info(f"DP ranks synchronized: should_ubatch={should_ubatch}, num_tokens_after_padding={num_tokens_after_padding}, synced_cudagraph_mode={synced_cudagraph_mode}")
     return should_ubatch, num_tokens_after_padding, synced_cudagraph_mode
 
 

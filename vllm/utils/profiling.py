@@ -63,13 +63,10 @@ ENABLE_PROFILE: bool = False
 
 
 def set_enable_profile(enabled: bool):
-    global ENABLE_PROFILE, _ACTIVE_PROFILE_LAYER_IDX, _NEXT_PROFILE_LAYER_OFFSET
+    global ENABLE_PROFILE
     ENABLE_PROFILE = enabled
     if not enabled:
         reset_step_profilers()
-        _KNOWN_PROFILE_LAYER_INDICES.clear()
-        _ACTIVE_PROFILE_LAYER_IDX = None
-        _NEXT_PROFILE_LAYER_OFFSET = 0
 
 
 class MoeLayerProfiledEvents(enum.StrEnum):
@@ -114,28 +111,15 @@ class NullProfiler:
 _NULL_PROFILER = NullProfiler()
 _TORCH_LAYER_PROFILER = TorchLayerProfiler()
 _LAYER_PROFILER: LayerProfiler = _NULL_PROFILER
-_KNOWN_PROFILE_LAYER_INDICES: set[int] = set()
-_ACTIVE_PROFILE_LAYER_IDX: int | None = None
-_NEXT_PROFILE_LAYER_OFFSET: int = 0
 
 
 def begin_step_profilers(attn_metadata: Any):
-    global _ACTIVE_PROFILE_LAYER_IDX, _NEXT_PROFILE_LAYER_OFFSET
-    if not ENABLE_PROFILE or not _KNOWN_PROFILE_LAYER_INDICES:
-        _ACTIVE_PROFILE_LAYER_IDX = None
-        return
-
-    layer_indices = sorted(_KNOWN_PROFILE_LAYER_INDICES)
-    _ACTIVE_PROFILE_LAYER_IDX = layer_indices[
-        _NEXT_PROFILE_LAYER_OFFSET % len(layer_indices)
-    ]
-    _NEXT_PROFILE_LAYER_OFFSET += 1
+    _ = attn_metadata
 
 
 def reset_step_profilers():
-    global _LAYER_PROFILER, _ACTIVE_PROFILE_LAYER_IDX
+    global _LAYER_PROFILER
     _LAYER_PROFILER = _NULL_PROFILER
-    _ACTIVE_PROFILE_LAYER_IDX = None
 
 
 def get_layer_profiler():
@@ -143,21 +127,13 @@ def get_layer_profiler():
 
 
 def update_layer_profiler(layer_idx: int, attn_metadata: Any):
-    global _LAYER_PROFILER, _ACTIVE_PROFILE_LAYER_IDX, _NEXT_PROFILE_LAYER_OFFSET
-    _KNOWN_PROFILE_LAYER_INDICES.add(layer_idx)
+    global _LAYER_PROFILER
+    _ = (layer_idx, attn_metadata)
     if not ENABLE_PROFILE:
         _LAYER_PROFILER = _NULL_PROFILER
         return _LAYER_PROFILER
 
-    if _ACTIVE_PROFILE_LAYER_IDX is None:
-        _ACTIVE_PROFILE_LAYER_IDX = layer_idx
-        _NEXT_PROFILE_LAYER_OFFSET += 1
-
-    _LAYER_PROFILER = (
-        _TORCH_LAYER_PROFILER
-        if layer_idx == _ACTIVE_PROFILE_LAYER_IDX
-        else _NULL_PROFILER
-    )
+    _LAYER_PROFILER = _TORCH_LAYER_PROFILER
     return _LAYER_PROFILER
 
 

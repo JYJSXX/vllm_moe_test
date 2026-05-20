@@ -234,11 +234,12 @@ class _CPUSHMDistributed:
             [torch.get_num_threads()],
             dtype=torch.int64,
         )
-        torch.distributed.all_reduce(
-            thread_num_tensor,
-            op=torch.distributed.ReduceOp.MIN,
-            group=self.communicator.device_group,
-        )
+        with torch.profiler.record_function("all_reduce_thread_num"):
+            torch.distributed.all_reduce(
+                thread_num_tensor,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.communicator.device_group,
+            )
         thread_num = thread_num_tensor.item()
 
         handle = torch.ops._C.init_shm_manager(

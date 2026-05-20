@@ -566,7 +566,10 @@ class ParallelConfig:
         # dp rank 1: has_unfinished_seqs=False
         # aggregated: has_unfinished_seqs=True
         # so this is an OR operation, i.e. MAX in integers
-        torch.distributed.all_reduce(tensor, op=ReduceOp.MAX, group=dp_group)
+        with torch.profiler.record_function("vllm:dp:has_unfinished:all_reduce"):
+            torch.distributed.all_reduce(
+                tensor, op=ReduceOp.MAX, group=dp_group
+            )
         aggregated_has_unfinished = bool(tensor.item())
         return aggregated_has_unfinished
 
@@ -577,7 +580,12 @@ class ParallelConfig:
         tensor = torch.tensor([kv_cache_memory], dtype=torch.int64, device="cpu")
         # we cannot use broadcast for stateless dp group since it depends
         # on global rank
-        torch.distributed.all_reduce(tensor, op=ReduceOp.MIN, group=dp_group)
+        with torch.profiler.record_function(
+            "vllm:dp:sync_kv_cache_memory_size:all_reduce"
+        ):
+            torch.distributed.all_reduce(
+                tensor, op=ReduceOp.MIN, group=dp_group
+            )
         return tensor.item()
 
     def compute_hash(self):
